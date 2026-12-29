@@ -210,6 +210,14 @@ test("parseConfigOptions, thinkingHeadline, and parseRetryLine parse real agy fo
 	);
 	expect(r503?.reason).toBe("Google model capacity (503)");
 	expect(r503?.delaySec).toBe(64);
+	// A local port of 42902 is no rate limit.
+	const post = 'request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": dial tcp: ';
+	expect(
+		agyMod.summarizeRetry(`${post}lookup daily-cloudcode-pa.googleapis.com on 10.0.0.2:53: write udp 10.0.0.1:42902->10.0.0.2:53: write: operation not permitted`),
+	).toBe("DNS lookup of daily-cloudcode-pa.googleapis.com failed (operation not permitted)");
+	expect(agyMod.summarizeRetry(`${post}10.0.0.3:443: connect: connection refused`)).toBe(
+		"Can't reach daily-cloudcode-pa.googleapis.com (connection refused)",
+	);
 	expect(agyMod.parseRetryLine("I1218 04:57:56 ordinary log line")).toBeUndefined();
 });
 
@@ -407,6 +415,10 @@ const texts = (prompts: Json[]): string[] => prompts.map(({ prompt }) => prompt.
 
 fake("reports a quota warning as an error, not an answer", async ({ start }) => {
 	await expect(start().ask("WARN")).rejects.toThrow("quota");
+});
+
+fake("a blank answer names the error agy gave up on", async ({ start }) => {
+	await expect(start().ask("GAVE_UP")).rejects.toThrow("Last error: DNS lookup of daily-cloudcode-pa.googleapis.com failed");
 });
 
 fake("reports a blank answer as an error", async ({ start }) => {

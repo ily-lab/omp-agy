@@ -184,6 +184,17 @@ async function prompt(requestId: number, sessionId: string, text: string): Promi
 		return end();
 	}
 
+	if (text.includes("GAVE_UP")) {
+		if (logFile) {
+			fs.appendFileSync(
+				logFile,
+				`I1228 23:51:21.654813 ${process.pid} machine_generate.go:599] Run: attempt 8 failed (request failed: Post "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse": dial tcp: lookup daily-cloudcode-pa.googleapis.com on 10.0.0.2:53: write udp 10.0.0.1:42902->10.0.0.2:53: write: operation not permitted), retrying in 1s\n`,
+			);
+		}
+		await Bun.sleep(1200);
+		return end();
+	}
+
 	if (text.includes("RETRY503_THEN_USAGE")) {
 		if (logFile) {
 			fs.appendFileSync(

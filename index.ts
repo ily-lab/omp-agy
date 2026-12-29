@@ -130,8 +130,15 @@ export function parseDelaySec(delay: string): number {
 }
 
 export function summarizeRetry(raw: string): string {
-	if (/429|RESOURCE_EXHAUSTED|rate.?limit|quota/i.test(raw)) return "Google rate limit (429)";
-	if (/503|CAPACITY|overloaded|UNAVAILABLE/i.test(raw)) return "Google model capacity (503)";
+	// Never got an answer from Google. Its ports and addresses can contain "429" too.
+	const unsent = raw.match(/^request failed: \w+ "https?:\/\/([^/"]+)[^"]*": (.+)$/);
+	if (unsent) {
+		const [, host, error] = unsent;
+		const cause = error.split(": ").at(-1);
+		return /\blookup /.test(error) ? `DNS lookup of ${host} failed (${cause})` : `Can't reach ${host} (${cause})`;
+	}
+	if (/\b429\b|RESOURCE_EXHAUSTED|rate.?limit|quota/i.test(raw)) return "Google rate limit (429)";
+	if (/\b503\b|CAPACITY|overloaded|UNAVAILABLE/i.test(raw)) return "Google model capacity (503)";
 	return raw.replace(/\s+/g, " ").trim().slice(0, 80);
 }
 
@@ -159,7 +166,8 @@ type Event =
 	| { type: "native"; id: string; name: string; args: Json }
 	| { type: "nativeDone"; id: string; text: string; isError: boolean; details?: Json }
 	| { type: "call"; id: string; name: string; args: Json }
-	| { type: "done" }
+	/** `unresolved`: the error agy was still retrying after when it ended the turn. */
+	| { type: "done"; unresolved?: string }
 	| { type: "error"; message: string };
 
 interface SessionConfig {
@@ -773,7 +781,8 @@ class Conversation {
 	/** Asks omp for a turn, for work agy did by itself. */
 	onWake: () => void = () => {};
 	#woken = false;
-	#retrying = false;
+	/** The error agy is retrying after; cleared by the next sign of life. */
+	#retrying?: RetryNotice;
 	/** Monotonic count of turn content/tool updates (excludes usage/command metadata). */
 	#contentSeq = 0;
 	/** Set while a stop is under way; nothing new may be sent until it is over. */
@@ -790,7 +799,7 @@ class Conversation {
 			if (id === this.id) {
 				this.lastUpdate = Date.now();
 				if (this.#retrying) {
-					this.#retrying = false;
+					this.#retrying = undefined;
 					this.push({ type: "clearRetry" });
 				}
 				this.#update(update);
@@ -798,7 +807,7 @@ class Conversation {
 		};
 		this.agy.onRetry = notice => {
 			if (!this.running) return;
-			this.#retrying = true;
+			this.#retrying = notice;
 			this.push({ type: "retry", notice });
 		};
 	}
@@ -918,7 +927,7 @@ class Conversation {
 		this.lastUpdate = Date.now();
 		if (this.#running++ === 0) {
 			this.#idle = Promise.withResolvers<void>();
-			this.#retrying = false;
+			this.#retrying = undefined;
 			this.agy.startLogTail();
 		}
 		const stale = this.queue.findIndex(event => event.type === "done");
@@ -941,9 +950,9 @@ class Conversation {
 
 	#settled(event: Event): void {
 		if (--this.#running > 0 && event.type === "done") return;
-		this.push(event);
+		this.push(event.type === "done" ? { ...event, unresolved: this.#retrying?.reason } : event);
 		if (this.#running > 0) return;
-		this.#retrying = false;
+		this.#retrying = undefined;
 		this.agy.stopLogTail();
 		this.#idle.resolve();
 		this.#closeWhenIdle();
@@ -1674,12 +1683,14 @@ export default function agyExtension(pi: ExtensionAPI) {
 				emit({ type: `${kind}_delta`, contentIndex: message.content.length - 1, delta });
 			},
 			/** Why a message that agy ended normally is no answer. agy reports quota and server errors as text. */
-			problem(): string | undefined {
+			problem(unresolved?: string): string | undefined {
 				const texts: string[] = message.content.filter((block: Json) => block.type === "text").map((block: Json) => block.text.trim());
 				const last = texts.at(-1) ?? "";
 				if (last.startsWith("⚠") && last.length < 1500) return last;
 				if (last || message.content.some((block: Json) => block.type === "toolCall")) return undefined;
-				return "agy ended its turn without an answer. Its quota may be used up: see /usage in `agy`.";
+				return unresolved
+					? `agy ended its turn without an answer. Last error: ${unresolved}`
+					: "agy ended its turn without an answer and gave no reason.";
 			},
 			toolName: (id: string): string | undefined => message.content.find((block: Json) => block.id === id)?.name,
 			tool(id: string, name: string, args: Json, ran: boolean) {
@@ -1841,7 +1852,7 @@ export default function agyExtension(pi: ExtensionAPI) {
 						break;
 					case "done": {
 						setWorking(undefined);
-						const problem = out.problem();
+						const problem = out.problem(event.unresolved);
 						if (problem) return await fail(problem);
 						return await finish(calling ? "toolUse" : "stop");
 					}

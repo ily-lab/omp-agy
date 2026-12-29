@@ -1,0 +1,30 @@
+{
+	"name": "omp-agy",
+	"version": "1.0.0",
+	"description": "Use Google's stock Antigravity CLI (agy acp) inside Oh My Pi with native multimodal tools, omp subagent orchestration, and manual multi-account support.",
+	"repository": "https://github.com/ily-lab/omp-agy",
+	"type": "module",
+	"keywords": [
+		"oh-my-pi",
+		"omp",
+		"omp-plugin",
+		"antigravity",
+		"agy",
+		"acp",
+		"gemini"
+	],
+	"omp": {
+		"extensions": [
+			"./index.ts"
+		]
+	},
+	"scripts": {
+		"test": "bun test ./test/fake.test.ts",
+		"test:live": "OMP_AGY_LIVE_TESTS=1 bun test --max-concurrency 6 ./test/live.test.ts"
+	},
+	"files": [
+		"index.ts",
+		"quota.ts",
+		"README.md"
+	]
+}

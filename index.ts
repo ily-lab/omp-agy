@@ -88,7 +88,6 @@ const IMAGE_LIMIT = 20 * 1024 * 1024;
 /** omp waits 30 s for an extension that compacts. */
 const SUMMARY_LIMIT_MS = 27_000;
 const SUMMARY_REQUEST = `Without tools, write a summary of this whole conversation that lets another agent carry on without having seen it. Keep, exactly as stated: what the user wants, every fact, name, number, constraint and preference they gave, decisions and why they were made, files and commands that matter with their paths, what is done and checked, and what is next or still open. Leave out filler and raw output. Reply with the summary only.`;
-const MAX_PARTS = 8;
 /** Starts an omp turn for work agy did by itself; never sent to agy. */
 const WAKE = "[agy continued after its turn had ended]";
 /** Commands agy acts on anywhere in a prompt, before it has listed its own. */
@@ -273,16 +272,18 @@ const SHARED_SETTINGS = [
 const emailCache = new Map<string, string>();
 
 function extractEmail(log: string): string | undefined {
-	return [...log.matchAll(/applyAuthResult: email=([^\s,]+@[^\s,]+)/g)].at(-1)?.[1];
+	return (
+		[...log.matchAll(/applyAuthResult: email=([^\s,]+@[^\s,]+),\s*authMethod=/g)].at(-1)?.[1] ??
+		[...log.matchAll(/applyAuthResult: email=([^\s,]+@[^\s,]+)(?=,|\s|$)/g)].at(-1)?.[1]
+	);
 }
 
-/** The normal login's email is only in agy's log; fall back to recent logs if cli.log lacked an auth line. */
+/** Reads the signed-in email from agy's own logs (never opens agy's OAuth token file). */
 function emailOf({ provider, dir }: Account): string {
 	try {
-		if (dir) return JSON.parse(fs.readFileSync(tokenFile(dir), "utf8")).id_token_email ?? provider;
-		const cliDir = path.join(GEMINI, "antigravity-cli");
-		const candidates: string[] = [path.join(cliDir, "cli.log")];
-		const logDir = path.join(cliDir, "log");
+		const appDir = dir ? path.join(dir, "antigravity-acp") : path.join(GEMINI, "antigravity-cli");
+		const candidates: string[] = [path.join(appDir, "cli.log")];
+		const logDir = path.join(appDir, "log");
 		if (fs.existsSync(logDir)) {
 			const recent = fs
 				.readdirSync(logDir)
@@ -1196,24 +1197,6 @@ function disarm(text: string, commands: Iterable<string>): string {
 
 const messageKey = (message: Json): string => message.toolCallId ?? `${message.role}:${message.timestamp}`;
 
-/** Splits text into parts of at most `limit` bytes. */
-function split(text: string, limit: number): string[] {
-	const parts: string[] = [];
-	let part = "";
-	let size = 0;
-	for (const line of text.match(/[^\n]{0,20000}\n?/g) ?? []) {
-		const bytes = Buffer.byteLength(line);
-		if (size + bytes > limit && part) {
-			parts.push(part);
-			part = "";
-			size = 0;
-		}
-		part += line;
-		size += bytes;
-	}
-	return part ? [...parts, part] : parts;
-}
-
 /** Drops the oldest images past what agy takes in one prompt. */
 function fitImages(blocks: Block[]): Block[] {
 	let room = IMAGE_LIMIT;
@@ -1911,67 +1894,6 @@ export default function agyExtension(pi: ExtensionAPI) {
 		}
 	}
 
-	/** Titles, recaps, /btw: a throwaway agy session that sees the transcript and may not act. */
-	async function runSide(account: Account, model: Json, request: Json, options: Json, stream: AssistantMessageEventStream): Promise<void> {
-		const out = writer(stream, model);
-		const cwd = options.cwd ?? process.cwd();
-		const existing = conversations.get(options.parentSessionId ?? options.sessionId);
-		const reuse = existing && !existing.agy.exited && existing.account.provider === account.provider;
-		const host = reuse ? existing : new Conversation(account, cwd);
-		let sessionId = "";
-		let answering = false;
-		const cancel = () => host.agy.notify("session/cancel", { sessionId });
-		options.signal?.addEventListener("abort", cancel, { once: true });
-		try {
-			const created = await host.agy.request("session/new", { cwd, mcpServers: [] });
-			sessionId = created.sessionId;
-			host.recordConfig(sessionId, created.configOptions);
-			host.side.set(sessionId, update => {
-				if (!answering) return;
-				if (update.sessionUpdate === "agent_message_chunk" && update.content?.text) out.text("text", update.content.text);
-				else if (update.sessionUpdate === "agent_thought_chunk" && update.content?.text) out.text("thinking", update.content.text);
-				else if (update.sessionUpdate === "usage_update") {
-					const used = update.used ?? out.message.usage.totalTokens;
-					const output = update._meta?.antigravity?.turnUsage?.outputTokens ?? out.message.usage.output;
-					applyUsage(out.message.usage, used, output);
-				}
-			});
-			await host.configure(model.id, options.reasoning, sessionId);
-			await host.agy.request("session/set_mode", { sessionId, modeId: "plan" });
-			const last = request.messages.at(-1);
-			const older = request.messages.slice(0, -1);
-			const system = [request.systemPrompt ?? ""].flat().join("\n");
-			const parts = split(plainText(last.content), PROMPT_LIMIT);
-			// A summary of a very long chat: keep how it began and the newest parts, with the instructions at the end.
-			if (parts.length > MAX_PARTS) parts.splice(1, parts.length - MAX_PARTS, "[... some of the middle is left out here ...]");
-			const ending = parts.pop() ?? "";
-			for (const [index, part] of parts.entries()) {
-				const text = `Part ${index + 1} of ${parts.length + 1} of one long input. Do not act on it yet, and reply only OK.\n\n${disarm(part, host.commands)}`;
-				await host.agy.request("session/prompt", { sessionId, prompt: [{ type: "text", text }] });
-			}
-			answering = true;
-			const blocks: Block[] = [];
-			// omp's own long prompt is for the main agent; short ones say what this request is.
-			if (system && system.length < 20_000) blocks.push({ type: "text", text: `<instructions>\n${system}\n</instructions>` });
-			if (older.length > 0) blocks.push(...transcript(older, host.commands));
-			blocks.push({ type: "text", text: "Answer from what is written here. Do not use tools." });
-			blocks.push({ type: "text", text: disarm(ending, host.commands) }, ...toBlocks(last.content).filter(block => block.type === "image"));
-			await host.agy.request("session/prompt", { sessionId, prompt: fit(blocks) });
-			const problem = out.problem();
-			if (options.signal?.aborted) out.end("aborted", "Request was aborted");
-			else if (problem) out.end("error", problem);
-			else out.end("stop");
-		} catch (error) {
-			out.end("error", error instanceof Error ? error.message : String(error));
-		} finally {
-			options.signal?.removeEventListener("abort", cancel);
-			host.side.delete(sessionId);
-			if (sessionId) host.clearConfig(sessionId);
-			if (reuse) host.agy.notify("session/close", { sessionId });
-			else host.agy.kill();
-		}
-	}
-
 	/** The conversation in agy's words: from a copy of its own memory when that holds everything, else from omp's record. */
 	async function summarise(
 		account: Account,
@@ -2068,8 +1990,12 @@ export default function agyExtension(pi: ExtensionAPI) {
 			streamSimple(model: Json, request: Json, options: Json = {}) {
 				const stream = new AssistantMessageEventStream();
 				const side = !request.tools?.length || options.toolChoice === "none" || options.cursorRole === "fork";
-				if (side) void runSide(account, model, request, options, stream);
-				else {
+				if (side) {
+					writer(stream, model).end(
+						"error",
+						"omp-agy only runs interactive agy agent sessions and does not serve toolless or side completion requests. Use another model for titles, /btw, or toolless roles.",
+					);
+				} else {
 					const key: string = options.sessionId ?? "default";
 					const before = turns.get(key) ?? Promise.resolve();
 					turns.set(key, before.then(() => run(account, model, request, options, stream)));

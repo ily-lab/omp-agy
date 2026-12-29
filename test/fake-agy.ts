@@ -269,12 +269,6 @@ async function prompt(requestId: number, sessionId: string, text: string): Promi
 		return;
 	}
 
-	if (text.includes("SIDE_THOUGHT")) {
-		think(sessionId, "**Side reasoning**\nThinking inside side turn.");
-		say(sessionId, "side ok");
-		return end();
-	}
-
 	think(sessionId, "hm");
 	if (text.includes("SILENT")) return;
 	if (text.includes("WARN")) {

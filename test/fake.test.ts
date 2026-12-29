@@ -281,7 +281,7 @@ function createMockHost(sessionId: string) {
 	return { provider: providers.get("agy")!, workingMessages, notifications, shutdown };
 }
 
-test("mirrors thinking headlines (including post-tool thoughts), streams live usage, and streams side thoughts", async () => {
+test("mirrors thinking headlines (including post-tool thoughts), streams live usage, and refuses toolless side turns", async () => {
 	const sessionId = `inproc-live-${crypto.randomUUID()}`;
 	const { provider, workingMessages, shutdown } = createMockHost(sessionId);
 	const model = provider.models.find((m: Json) => m.id === "gemini-4-neon");
@@ -309,19 +309,23 @@ test("mirrors thinking headlines (including post-tool thoughts), streams live us
 	expect(workingMessages).toContain("Thinking: After native tool");
 	expect(workingMessages.at(-1)).toBeUndefined();
 
-	// Side turn (/btw, recaps) streams agent_thought_chunk as thinking blocks.
-	const sideStream = provider.streamSimple(
-		model,
-		{
-			tools: [],
-			messages: [{ role: "user", content: "SIDE_THOUGHT", timestamp: Date.now() }],
-		},
-		{ sessionId, parentSessionId: sessionId, cwd: ROOT, reasoning: "high" },
-	) as MockEventStream;
-	const sideMsg = await sideStream.result();
-	expect(sideStream.events.some(e => e.type === "thinking_delta" && e.delta.includes("Side reasoning"))).toBe(true);
-	expect(sideMsg.content.some((b: Json) => b.type === "thinking" && b.thinking.includes("Side reasoning"))).toBe(true);
-	expect(sideMsg.content.some((b: Json) => b.type === "text" && b.text.includes("side ok"))).toBe(true);
+	// Toolless / side requests (titles, /btw, toolChoice: "none", fork) fail closed without acting as a raw model proxy.
+	for (const [req, opts] of [
+		[{ tools: [], messages: [{ role: "user", content: "hi", timestamp: Date.now() }] }, { sessionId, cwd: ROOT }],
+		[
+			{ tools: [{ name: "task", description: "task", parameters: { type: "object" } }], messages: [{ role: "user", content: "hi", timestamp: Date.now() }] },
+			{ sessionId, cwd: ROOT, toolChoice: "none" },
+		],
+		[
+			{ tools: [{ name: "task", description: "task", parameters: { type: "object" } }], messages: [{ role: "user", content: "hi", timestamp: Date.now() }] },
+			{ sessionId, cwd: ROOT, cursorRole: "fork" },
+		],
+	] as [Json, Json][]) {
+		const sideStream = provider.streamSimple(model, req, opts) as MockEventStream;
+		const sideMsg = await sideStream.result();
+		expect(sideMsg.stopReason).toBe("error");
+		expect(sideMsg.errorMessage).toContain("does not serve toolless or side completion requests");
+	}
 
 	shutdown();
 });
@@ -760,11 +764,16 @@ test("parseModelsOutput and readModels discover base models and sorted efforts f
 	expect(live.find(m => m.id === "claude-opus-5-5")?.efforts).toEqual(["low", "medium", "high"]);
 });
 
-test("/agy refresh discovers models into cache and /agy remove unregisters and deletes an added account", async () => {
+test("/agy refresh discovers models, reads added-account email from agy logs (never token file), and /agy remove cleans up", async () => {
 	const inprocAccounts = path.join(ROOT, "inproc-accounts");
 	const workDir = path.join(inprocAccounts, "work");
 	fs.mkdirSync(path.join(workDir, "antigravity-acp"), { recursive: true });
-	fs.writeFileSync(path.join(workDir, "antigravity-acp", "antigravity-oauth-token"), JSON.stringify({ id_token_email: "work@example.com" }));
+	// Deliberately put an invalid/sentinel payload in the OAuth token file to prove omp-agy never reads it.
+	fs.writeFileSync(path.join(workDir, "antigravity-acp", "antigravity-oauth-token"), "NOT_JSON_DO_NOT_READ");
+	fs.writeFileSync(
+		path.join(workDir, "antigravity-acp", "cli.log"),
+		"I1229 09:35:15.000 1 server_oauth.go:390] applyAuthResult: email=work@example.com, authMethod=consumer, quotaProject=\n",
+	);
 
 	const registered = new Map<string, Json>();
 	const unregistered: string[] = [];
@@ -789,6 +798,9 @@ test("/agy refresh discovers models into cache and /agy remove unregisters and d
 
 	const agyCmd = commands.get("agy")!;
 	const ctx: Json = { cwd: ROOT, ui: { notify: (msg: string) => notes.push(msg), input: async () => "" } };
+
+	await agyCmd("", ctx);
+	expect(notes.at(-1)).toContain("agy-work: work@example.com");
 
 	await agyCmd("refresh", ctx);
 	const agyModels = registered.get("agy")?.models?.map((m: Json) => m.id) ?? [];

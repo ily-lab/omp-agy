@@ -69,6 +69,8 @@ const CALL_GRACE_MS = 1000;
 const MESSAGE_GRACE_MS = 5000;
 /** agy that has not stopped by then is killed; its conversation is on disk and resumes. */
 const CANCEL_LIMIT_MS = 5000;
+/** Grace period after SIGTERM before escalating to SIGKILL when terminating agy. */
+const KILL_GRACE_MS = 2000;
 const REQUEST_LIMIT_MS = 60_000;
 /** Tests shorten it. */
 const MINUTE = Number(process.env.OMP_AGY_MINUTE_MS ?? 60_000);
@@ -417,12 +419,14 @@ class Agy {
 	readonly #child: ChildProcess;
 	readonly #pending = new Map<number, { resolve: (value: Json) => void; reject: (error: Error) => void }>();
 	readonly #ready: Promise<unknown>;
+	readonly #exit = Promise.withResolvers<void>();
 	readonly logFile: string;
 	#nextId = 1;
 	#logOffset = 0;
 	#logRest = "";
 	#logDecoder = new TextDecoder();
 	#logTimer?: Timer;
+	#killTimer?: Timer;
 	exited = false;
 	onUpdate: (sessionId: string, update: Json) => void = () => {};
 	onPermission: (params: Json) => Promise<Json> = async () => ({ outcome: { outcome: "cancelled" } });
@@ -432,9 +436,15 @@ class Agy {
 		this.logFile = allocateLogFile();
 		this.#child = spawnAgy(account, cwd, [], this.logFile);
 		const fail = (error: Error) => {
+			if (this.exited) return;
 			this.exited = true;
+			if (this.#killTimer) {
+				clearTimeout(this.#killTimer);
+				this.#killTimer = undefined;
+			}
 			this.stopLogTail();
 			this.cleanupLog();
+			this.#exit.resolve();
 			for (const { reject } of this.#pending.values()) reject(error);
 			this.#pending.clear();
 		};
@@ -551,7 +561,26 @@ class Agy {
 	kill(): void {
 		this.stopLogTail();
 		this.cleanupLog();
-		this.#child.kill();
+		if (this.exited) return;
+		try {
+			this.#child.kill();
+		} catch {}
+		if (!this.#killTimer) {
+			this.#killTimer = setTimeout(() => {
+				this.#killTimer = undefined;
+				if (!this.exited) {
+					try {
+						this.#child.kill("SIGKILL");
+					} catch {}
+				}
+			}, KILL_GRACE_MS);
+			this.#killTimer.unref();
+		}
+	}
+
+	async waitExit(timeoutMs = KILL_GRACE_MS + 500): Promise<void> {
+		if (this.exited) return;
+		await Promise.race([this.#exit.promise, Bun.sleep(timeoutMs)]);
 	}
 
 	#send(method: string, params: Json): Promise<Json> {
@@ -787,6 +816,7 @@ class Conversation {
 	#contentSeq = 0;
 	/** Set while a stop is under way; nothing new may be sent until it is over. */
 	stopping?: Promise<void>;
+	#closing?: Promise<void>;
 	#idleTimer?: Timer;
 	tools: Json[] = [];
 
@@ -960,6 +990,7 @@ class Conversation {
 
 	#closeWhenIdle(): void {
 		clearTimeout(this.#idleTimer);
+		if (this.agy.exited) return;
 		this.#idleTimer = setTimeout(() => {
 			if (this.running || this.agy.exited) return;
 			if (this.side.size > 0 || this.attached || this.agy.busy) this.#closeWhenIdle();
@@ -968,30 +999,28 @@ class Conversation {
 		this.#idleTimer.unref();
 	}
 
-	/** Detaches this conversation from its session: kills immediately if idle, otherwise reaps once idle. */
-	retire(onDone: () => void): void {
-		this.onWake = () => {};
-		const tryClose = (): boolean => {
-			if (this.agy.exited) {
-				onDone();
-				return true;
-			}
-			if (!this.running && this.side.size === 0 && !this.attached && !this.agy.busy) {
-				this.agy.kill();
-				onDone();
-				return true;
-			}
-			return false;
-		};
-		if (tryClose()) return;
+	/** Stops this conversation and terminates its agy process immediately so it cannot keep running in the background. */
+	dispose(): void {
 		clearTimeout(this.#idleTimer);
-		const poll = () => {
-			if (tryClose()) return;
-			this.#idleTimer = setTimeout(poll, Math.min(IDLE_LIMIT_MS, 5_000));
-			this.#idleTimer.unref();
-		};
-		this.#idleTimer = setTimeout(poll, Math.min(IDLE_LIMIT_MS, 5_000));
-		this.#idleTimer.unref();
+		this.#idleTimer = undefined;
+		this.onWake = () => {};
+		for (const dialog of this.dialogs.values()) dialog.abort();
+		for (const answer of this.calls.values()) answer("Conversation closed.", true);
+		if (!this.agy.exited) {
+			if (this.id) {
+				this.agy.notify("session/cancel", { sessionId: this.id });
+				this.agy.notify("session/close", { sessionId: this.id });
+			}
+			this.agy.kill();
+		}
+	}
+
+	/** Closes the conversation and waits for its agy process (and any child tasks) to exit. */
+	close(): Promise<void> {
+		return (this.#closing ??= (async () => {
+			this.dispose();
+			if (!this.agy.exited) await this.agy.waitExit();
+		})());
 	}
 
 	/** Stops the turn and drops what it still sends. */
@@ -1319,8 +1348,8 @@ function plainSchema(schema: unknown): unknown {
  */
 interface Shared {
 	conversations: Map<string, Conversation>;
-	/** Conversations replaced while still busy or running; reaped once idle. */
-	retired: Set<Conversation>;
+	/** In-flight teardowns by session key so a replacement agy waits for the old process to exit. */
+	closing: Map<string, Promise<void>>;
 	daemons: DaemonManager;
 	contexts: Map<string, ExtensionContext>;
 	/** The last turn of each session. omp starts the next one before an interrupted one has wound down. */
@@ -1336,7 +1365,7 @@ function sharedState(): Shared {
 	if (!holder[key]) {
 		const state: Shared = {
 			conversations: new Map(),
-			retired: new Set(),
+			closing: new Map(),
 			daemons: new DaemonManager(),
 			contexts: new Map(),
 			turns: new Map(),
@@ -1344,9 +1373,8 @@ function sharedState(): Shared {
 		};
 		holder[key] = state;
 		process.once("exit", () => {
-			for (const conversation of [...state.conversations.values(), ...state.retired]) {
-				conversation.agy.kill();
-				conversation.agy.cleanupLog();
+			for (const conversation of state.conversations.values()) {
+				conversation.dispose();
 			}
 		});
 	}
@@ -1357,6 +1385,19 @@ export default function agyExtension(pi: ExtensionAPI) {
 	const shared = sharedState();
 	const { conversations, contexts, turns } = shared;
 
+	async function closeConversation(key: string, target?: Conversation): Promise<void> {
+		const conv = target ?? conversations.get(key);
+		if (!conv) return;
+		if (conversations.get(key) === conv) conversations.delete(key);
+		const closing = conv.close();
+		const prev = shared.closing.get(key);
+		const done = (prev ? Promise.all([prev, closing]).then(() => undefined) : closing).finally(() => {
+			if (shared.closing.get(key) === done) shared.closing.delete(key);
+		});
+		shared.closing.set(key, done);
+		await done;
+	}
+
 	/** MCP server with omp's tools, one path per conversation. */
 	function serverUrl(): string {
 		shared.server ??= Bun.serve({
@@ -1365,7 +1406,7 @@ export default function agyExtension(pi: ExtensionAPI) {
 			idleTimeout: 255,
 			async fetch(request) {
 				const secret = new URL(request.url).pathname.slice(1);
-				const conversation = [...conversations.values(), ...shared.retired].find(item => item.secret === secret);
+				const conversation = [...conversations.values()].find(item => item.secret === secret);
 				if (!conversation) return new Response(null, { status: 404 });
 				if (request.method !== "POST") return new Response(null, { status: 405 });
 				const message: Json = await request.json();
@@ -1581,6 +1622,7 @@ export default function agyExtension(pi: ExtensionAPI) {
 		const last = lastId ? { id: lastId, step: Number(lastStep) } : undefined;
 		const origin: number = messages[0]?.timestamp ?? 0;
 
+		await shared.closing.get(key);
 		const existing = conversations.get(key);
 		await existing?.stopping;
 		const broken = existing !== undefined && existing.failures >= 3;
@@ -1597,10 +1639,7 @@ export default function agyExtension(pi: ExtensionAPI) {
 			existing.origin = origin;
 			return { conversation: existing, after: mine + 1, fresh: false };
 		}
-		if (existing) {
-			shared.retired.add(existing);
-			existing.retire(() => shared.retired.delete(existing));
-		}
+		if (existing) await closeConversation(key, existing);
 		const conversation = new Conversation(account, cwd);
 		conversation.tools = request.tools;
 		conversation.agy.onPermission = params => askPermission(key, conversation, params);
@@ -2075,9 +2114,11 @@ export default function agyExtension(pi: ExtensionAPI) {
 
 	/** The session this copy of the extension belongs to. */
 	let own = "";
+	const dropOwn = () => {
+		if (own) return closeConversation(own);
+	};
 	const leave = () => {
-		conversations.get(own)?.agy.kill();
-		conversations.delete(own);
+		if (own) void closeConversation(own);
 		contexts.delete(own);
 		turns.delete(own);
 		shared.wakers.delete(own);
@@ -2094,6 +2135,16 @@ export default function agyExtension(pi: ExtensionAPI) {
 	pi.on("session_start", enter);
 	pi.on("session_switch", enter);
 	pi.on("session_shutdown", leave);
+	// Terminate the previous agy process immediately on compaction, rewind, branch, clear, or switching to another provider
+	// so its internal timers/tasks cannot keep running invisibly in the background.
+	pi.on("session_compact", dropOwn);
+	pi.on("session_tree", dropOwn);
+	pi.on("session_branch", dropOwn);
+	pi.on("session_clear", dropOwn);
+	pi.on("agent_start", (_event, ctx) => {
+		const conv = own ? conversations.get(own) : undefined;
+		if (conv && ctx.model && conv.account.provider !== ctx.model.provider) return closeConversation(own, conv);
+	});
 	// Left alone, omp packs an agy conversation into images and drops what does not fit.
 	pi.on("session_before_compact", async (event, ctx) => {
 		const { model } = ctx;
@@ -2153,10 +2204,7 @@ export default function agyExtension(pi: ExtensionAPI) {
 					return;
 				}
 				for (const [sid, conv] of [...conversations.entries()]) {
-					if (conv.account.provider === provider) {
-						conv.agy.kill();
-						conversations.delete(sid);
-					}
+					if (conv.account.provider === provider) await closeConversation(sid, conv);
 				}
 				fs.rmSync(dir, { recursive: true, force: true });
 				fs.rmSync(modelsCachePath(provider), { force: true });

@@ -593,12 +593,22 @@ fake("detached daemon survives session/cancel (Esc) and agy SIGKILL, and stops c
 	}
 });
 
-fake("does not kill a busy agy process when switching accounts mid-work", async ({ start, dir }) => {
+fake("kills the old busy agy process on account switch while detached daemons survive", async ({ start, dir }) => {
 	const other = path.join(dir, "accounts", "other", "antigravity-acp");
 	fs.mkdirSync(other, { recursive: true });
 	fs.writeFileSync(path.join(other, "antigravity-oauth-token"), "{}");
 
 	const omp = start();
+	const from = omp.events.length;
+	omp.send("prompt", { message: "START_DAEMON" });
+	const update = await omp.until(event => event.type === "message_update" && JSON.stringify(event).includes("dev-srv"), from);
+	const payloadText = update.message.content.find((b: Json) => b.type === "text")!.text;
+	const { daemon, doomedPid } = JSON.parse(payloadText);
+	await omp.call("abort");
+	await omp.until(event => event.type === "prompt_result", from);
+	expect(isAlive(doomedPid)).toBe(false);
+	expect(isAlive(daemon.pid)).toBe(true);
+
 	const reply = await omp.ask("BUSY_CHILD");
 	const match = reply.match(/busy pid=(\d+) child=(\d+)/);
 	expect(match).not.toBeNull();
@@ -608,16 +618,70 @@ fake("does not kill a busy agy process when switching accounts mid-work", async 
 	expect(isAlive(childPid)).toBe(true);
 
 	try {
-		// Switch account while the original agy process is busy -> must NOT kill it immediately.
+		// Switching accounts must terminate the old agy and its owned child (preventing ghost loops),
+		// while detached omp-managed daemons survive and stay controllable.
 		await omp.use("agy-other/gemini-4-neon");
-		const otherReply = await omp.ask("hello");
-		expect(otherReply).toContain("done");
-		expect(isAlive(agyPid)).toBe(true);
-		expect(isAlive(childPid)).toBe(true);
+		const otherReply = await omp.ask("LIST_DAEMONS");
+		expect(otherReply).toContain(daemon.id);
+		expect(otherReply).toContain("running");
+		expect(isAlive(agyPid)).toBe(false);
+		expect(isAlive(childPid)).toBe(false);
+		expect(isAlive(daemon.pid)).toBe(true);
+
+		const stopped = await omp.ask(`STOP_DAEMON ${daemon.id}`);
+		expect(stopped).toContain(`Stopped daemon ${daemon.id}`);
+		expect(isAlive(daemon.pid)).toBe(false);
 	} finally {
+		for (const pid of [agyPid, childPid]) {
+			try {
+				process.kill(pid, "SIGKILL");
+			} catch {}
+		}
 		try {
-			process.kill(childPid, "SIGKILL");
+			process.kill(-daemon.pid, "SIGKILL");
 		} catch {}
+	}
+});
+
+fake("terminates pre-compaction agy with active background task and timers immediately on compact", async ({ start, dir }) => {
+	const marker = path.join(dir, "ghost-marker.log");
+	const omp = start([], { OMP_AGY_MINUTE_MS: "100" });
+	// Give omp enough history (> keepRecentTokens) to actually perform compaction.
+	await omp.ask(`turn one ${"alpha ".repeat(10_000)}`);
+	await omp.ask(`turn two ${"beta ".repeat(10_000)}`);
+	const reply = await omp.ask(`GHOST_TIMER ${marker}`);
+	const match = reply.match(/ghost pid=(\d+) child=(\d+)/);
+	expect(match).not.toBeNull();
+	const oldAgyPid = Number(match![1]);
+	const oldChildPid = Number(match![2]);
+	expect(isAlive(oldAgyPid)).toBe(true);
+	expect(isAlive(oldChildPid)).toBe(true);
+
+	try {
+		await omp.call("compact");
+		// Even before any post-compaction prompt is sent, the old agy and its background task must be dead.
+		expect(isAlive(oldAgyPid)).toBe(false);
+		expect(isAlive(oldChildPid)).toBe(false);
+
+		// Remove any ticks written before compaction and verify no ghost timer fires afterwards.
+		fs.rmSync(marker, { force: true });
+		await Bun.sleep(450);
+		expect(fs.existsSync(marker)).toBe(false);
+
+		// Next turn spawns a fresh agy cleanly and leaves at most 1 (never the old) agy process running.
+		const nextReply = await omp.ask("after compact");
+		const nextMatch = nextReply.match(/done (\d+)/);
+		expect(nextMatch).not.toBeNull();
+		expect(Number(nextMatch![1])).not.toBe(oldAgyPid);
+		const pids = await omp.agyPids();
+		expect(pids).not.toContain(oldAgyPid);
+		expect(pids.length).toBeLessThanOrEqual(1);
+	} finally {
+		for (const pid of [oldAgyPid, oldChildPid]) {
+			try {
+				process.kill(pid, "SIGKILL");
+			} catch {}
+		}
 	}
 });
 

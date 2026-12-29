@@ -244,6 +244,31 @@ async function prompt(requestId: number, sessionId: string, text: string): Promi
 		return end();
 	}
 
+	const ghostMatch = text.match(/GHOST_TIMER\s+(\S+)/);
+	if (ghostMatch) {
+		const marker = ghostMatch[1]!;
+		const child = spawn("sleep", ["30"], { stdio: "ignore" });
+		ownedChildren.add(child);
+		// Simulate an open agy background task + scheduled wakeup loop that keeps session/prompt open.
+		update(sessionId, {
+			sessionUpdate: "tool_call",
+			toolCallId: "ghost-task",
+			name: "run_command",
+			kind: "execute",
+			status: "in_progress",
+			title: "background loop",
+			rawInput: { CommandLine: "sleep 30" },
+		});
+		say(sessionId, `ghost pid=${process.pid} child=${child.pid}`);
+		const timer = setInterval(() => {
+			try {
+				fs.appendFileSync(marker, `tick:${process.pid}\n`);
+			} catch {}
+		}, 150);
+		timer.unref();
+		return;
+	}
+
 	if (text.includes("SIDE_THOUGHT")) {
 		think(sessionId, "**Side reasoning**\nThinking inside side turn.");
 		say(sessionId, "side ok");

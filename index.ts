@@ -19,7 +19,7 @@ import * as readline from "node:readline";
 import { AssistantMessageEventStream } from "@oh-my-pi/pi-ai";
 import { kCursorExecResolved } from "@oh-my-pi/pi-ai/utils/block-symbols";
 import type { ExtensionAPI, ExtensionContext } from "@oh-my-pi/pi-coding-agent";
-import { readUsage, toLimits } from "./quota";
+import { EFFORT_ORDER, type ModelSpec, readModels, readUsage, toLimits } from "./quota";
 
 const HOME = os.homedir();
 const ROOT = process.env.OMP_AGY_DIR ?? path.join(HOME, ".omp", "agy");
@@ -59,6 +59,8 @@ const STEPS_KEEP = 200;
 const DAEMON_LOG_DAYS = 7;
 const DAEMON_STOP_GRACE_MS = 2000;
 const LOGS_DIR = path.join(ROOT, ".logs");
+const MODELS_DIR = path.join(ROOT, ".models");
+const MODELS_CACHE_TTL_MS = 6 * 3_600_000;
 const LOG_MAX_AGE_MS = 24 * 3_600_000;
 const LOG_POLL_MS = 250;
 const RETRY_RE = /Run: attempt (\d+) failed \((.+?)\), retrying in (\S+)/;
@@ -91,12 +93,13 @@ const WAKE = "[agy continued after its turn had ended]";
 const COMMANDS = ["goal", "compact", "schedule", "browser", "plan", "grill-me", "teamwork", "learn", "boost", "swarm", "usage"];
 /** omp tools agy has no equivalent of. Its own cover files, shell and search. */
 const SHARED_TOOLS = ["task", "wait", "todo", "ask", "yield"];
-const MODELS: [id: string, name: string, efforts: string[]][] = [
-	["gemini-4-neon", "Gemini 4 Neon", ["low", "medium", "high", "xhigh"]],
-	["gemini-4-carbon", "Gemini 4 Carbon", ["low", "medium", "high"]],
-	["gemini-4-hydrogen", "Gemini 4 Hydrogen", ["low", "medium", "high", "xhigh"]],
-	["gemini-pro-orchestrator-neon", "Orchestrator (Neon)", []],
+const DEFAULT_MODELS: ModelSpec[] = [
+	{ id: "gemini-4-neon", name: "Gemini Neon", efforts: ["low", "medium", "high", "xhigh"] },
+	{ id: "gemini-4-carbon", name: "Gemini Carbon", efforts: ["low", "medium", "high"] },
+	{ id: "gemini-4-hydrogen", name: "Gemini Hydrogen", efforts: ["low", "medium", "high", "xhigh"] },
+	{ id: "gemini-pro-orchestrator-neon", name: "Orchestrator (Neon)", efforts: [] },
 ];
+const knownModelEfforts = new Map<string, string[]>(DEFAULT_MODELS.map(m => [m.id, m.efforts]));
 const INSTRUCTIONS = `You are running inside omp, the user's coding agent UI. These tools are omp's own.
 - task starts omp subagents (other models, such as Claude Opus or GPT). Prefer it over your native subagents. It returns at once with their IDs.
 - Results are delivered to you as a message when each subagent finishes. When nothing else is left to do, end your turn; you are woken with the result. Never poll.
@@ -165,11 +168,9 @@ interface SessionConfig {
 	offeredEfforts?: string[];
 }
 
-const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
-
 /** Picks the best supported thought_level for a model, clamping high values instead of falling back to low. */
 export function effortFor(model: { id: string }, reasoning: string | undefined, offered?: readonly string[]): string | undefined {
-	const efforts = offered !== undefined ? offered : (MODELS.find(([id]) => id === model.id)?.[2] ?? []);
+	const efforts = offered !== undefined ? offered : (knownModelEfforts.get(model.id) ?? []);
 	if (efforts.length === 0) return undefined;
 	if (reasoning === "off") return efforts[0];
 	const fallback = efforts.includes("high") ? "high" : efforts.at(-1);
@@ -1969,7 +1970,44 @@ export default function agyExtension(pi: ExtensionAPI) {
 		return { provider, fetchedAt: Date.now(), limits, metadata: { email: emailOf({ provider, dir }) } };
 	}
 
-	function register(account: Account): void {
+	const registeredModels = new Map<string, ModelSpec[]>();
+	const inflightModels = new Map<string, Promise<ModelSpec[] | null>>();
+
+	const modelsCachePath = (provider: string) => path.join(MODELS_DIR, `${provider}.json`);
+
+	function readCachedModels(provider: string): { fetchedAt: number; models: ModelSpec[] } | null {
+		try {
+			const data = JSON.parse(fs.readFileSync(modelsCachePath(provider), "utf8"));
+			if (!Array.isArray(data?.models) || data.models.length === 0) return null;
+			const models: ModelSpec[] = data.models
+				.filter((m: any) => typeof m?.id === "string" && typeof m?.name === "string" && Array.isArray(m?.efforts))
+				.map((m: any) => ({ id: m.id, name: m.name, efforts: m.efforts.filter((e: any) => typeof e === "string") }));
+			if (models.length === 0) return null;
+			return { fetchedAt: typeof data.fetchedAt === "number" ? data.fetchedAt : 0, models };
+		} catch {
+			return null;
+		}
+	}
+
+	function writeCachedModels(provider: string, models: ModelSpec[]): void {
+		try {
+			fs.mkdirSync(MODELS_DIR, { recursive: true, mode: 0o700 });
+			const file = modelsCachePath(provider);
+			const tmp = `${file}.${process.pid}.${crypto.randomUUID().slice(0, 8)}.tmp`;
+			fs.writeFileSync(tmp, `${JSON.stringify({ fetchedAt: Date.now(), models }, null, 2)}\n`, { mode: 0o600 });
+			fs.renameSync(tmp, file);
+		} catch {}
+	}
+
+	function modelsEqual(a: ModelSpec[] | undefined, b: ModelSpec[]): boolean {
+		if (!a || a.length !== b.length) return false;
+		return a.every((m, i) => m.id === b[i]!.id && m.name === b[i]!.name && m.efforts.join(",") === b[i]!.efforts.join(","));
+	}
+
+	function register(account: Account, explicitModels?: ModelSpec[]): void {
+		const list = explicitModels ?? readCachedModels(account.provider)?.models ?? DEFAULT_MODELS;
+		for (const m of list) knownModelEfforts.set(m.id, m.efforts);
+		registeredModels.set(account.provider, list);
 		pi.registerProvider(account.provider, {
 			usage: { id: account.provider, retainLastGoodOnFailure: true, fetchUsage: () => fetchUsage(account) },
 			baseUrl: "https://agy.invalid/",
@@ -1988,17 +2026,38 @@ export default function agyExtension(pi: ExtensionAPI) {
 				}
 				return stream;
 			},
-			models: MODELS.map(([id, name, efforts]) => ({
+			models: list.map(({ id, name, efforts }) => ({
 				id,
 				name,
 				reasoning: efforts.length > 0,
-				...(efforts.length > 0 ? { thinking: { mode: "effort", efforts, defaultLevel: "high" } } : {}),
+				...(efforts.length > 0 ? { thinking: { mode: "effort", efforts, defaultLevel: efforts.includes("high") ? "high" : efforts.at(-1) } } : {}),
 				input: ["text", "image"],
 				cost: { input: 0, output: 0, cacheRead: 0, cacheWrite: 0 },
 				contextWindow: 1_048_576,
 				maxTokens: 65_536,
 			})),
 		} as never);
+	}
+
+	async function refreshModels(account: Account, force = false): Promise<ModelSpec[] | null> {
+		if (!force) {
+			const cached = readCachedModels(account.provider);
+			if (cached && Date.now() - cached.fetchedAt < MODELS_CACHE_TTL_MS) return cached.models;
+		}
+		const existing = inflightModels.get(account.provider);
+		if (existing) return existing;
+		const job = readModels(AGY, account.dir)
+			.then(discovered => {
+				writeCachedModels(account.provider, discovered);
+				if (!modelsEqual(registeredModels.get(account.provider), discovered)) register(account, discovered);
+				return discovered;
+			})
+			.catch(() => null)
+			.finally(() => {
+				inflightModels.delete(account.provider);
+			});
+		inflightModels.set(account.provider, job);
+		return job;
 	}
 
 	for (const account of accounts()) register(account);
@@ -2019,6 +2078,7 @@ export default function agyExtension(pi: ExtensionAPI) {
 		contexts.set(own, ctx);
 		// A finished subagent is not started again: its result has been delivered.
 		if (ctx.hasUI) shared.wakers.set(own, () => pi.sendMessage({ customType: "agy-wake", content: WAKE, display: false }, { triggerTurn: true }));
+		for (const account of accounts()) void refreshModels(account);
 	};
 	pi.on("session_start", enter);
 	pi.on("session_switch", enter);
@@ -2056,14 +2116,54 @@ export default function agyExtension(pi: ExtensionAPI) {
 	});
 
 	pi.registerCommand("agy", {
-		description: "Antigravity accounts: /agy lists them, /agy login <name> adds or renews one",
+		description: "Antigravity accounts: /agy lists them, /agy login <name>, /agy remove <name>, /agy refresh",
 		handler: async (args, ctx) => {
 			const [action, name] = args.trim().split(/\s+/);
+			if (action === "refresh") {
+				const list = accounts();
+				const results = await Promise.all(
+					list.map(async account => {
+						const models = await refreshModels(account, true);
+						return `${account.provider}: ${models ? `${models.length} models` : "refresh failed (kept cached)"}`;
+					}),
+				);
+				ctx.ui.notify(`Refreshed Antigravity models:\n${results.join("\n")}`, "info");
+				return;
+			}
+			if (action === "remove" || action === "logout") {
+				if (!name || !/^[a-z0-9][a-z0-9-]*$/.test(name)) {
+					ctx.ui.notify("Usage: /agy remove <name> (removes an added account; the default 'agy' login is managed by `agy`)", "warning");
+					return;
+				}
+				const dir = path.join(ROOT, name);
+				const provider = `agy-${name}`;
+				if (!fs.existsSync(dir)) {
+					ctx.ui.notify(`No added account named "${name}".`, "warning");
+					return;
+				}
+				for (const [sid, conv] of [...conversations.entries()]) {
+					if (conv.account.provider === provider) {
+						conv.agy.kill();
+						conversations.delete(sid);
+					}
+				}
+				fs.rmSync(dir, { recursive: true, force: true });
+				fs.rmSync(modelsCachePath(provider), { force: true });
+				emailCache.delete(provider);
+				registeredModels.delete(provider);
+				(pi as any).unregisterProvider?.(provider);
+				ctx.ui.notify(`Removed ${provider}.`, "info");
+				return;
+			}
 			if (action !== "login") {
 				const rows = accounts().map(account => {
-					return `${account.provider}: ${emailOf(account)}`;
+					const count = registeredModels.get(account.provider)?.length ?? DEFAULT_MODELS.length;
+					return `${account.provider}: ${emailOf(account)} (${count} models)`;
 				});
-				ctx.ui.notify(`${rows.join("\n")}\n\nSwitch with /model. Add one with /agy login <name>.`, "info");
+				ctx.ui.notify(
+					`${rows.join("\n")}\n\nSwitch with /model. Commands: /agy login <name>, /agy remove <name>, /agy refresh.`,
+					"info",
+				);
 				return;
 			}
 			if (!name || !/^[a-z0-9][a-z0-9-]*$/.test(name)) {
@@ -2084,7 +2184,8 @@ export default function agyExtension(pi: ExtensionAPI) {
 			});
 			const [code] = await exit;
 			if (code === 0 && fs.existsSync(tokenFile(account.dir!))) {
-				register(account);
+				const discovered = await refreshModels(account, true).catch(() => null);
+				register(account, discovered ?? undefined);
 				ctx.ui.notify(`Signed in. Pick ${account.provider} in /model.`, "info");
 			} else ctx.ui.notify("Sign-in did not finish.", "warning");
 		},

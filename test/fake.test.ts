@@ -5,7 +5,7 @@ import * as os from "node:os";
 import * as path from "node:path";
 import { $ } from "bun";
 import { type Json, Omp, open } from "./driver";
-import { clearUsageCache, ensureAccountLink, readUsage, toLimits } from "../quota";
+import { clearUsageCache, ensureAccountLink, parseModelsOutput, readModels, readUsage, toLimits } from "../quota";
 
 const ROOT = fs.mkdtempSync(path.join(os.tmpdir(), "omp-agy-fake-"));
 const EXT = path.join(import.meta.dir, "..", "index.ts");
@@ -652,4 +652,78 @@ test("resolveAgyBinary checks AGY_BIN, PATH, common install locations, then fall
 	expect(resolveAgyBinary({}, () => null, p => p === "/home/u/.local/bin/agy", "/home/u", "linux")).toBe("/home/u/.local/bin/agy");
 	expect(resolveAgyBinary({}, () => null, p => p === "/opt/homebrew/bin/agy", "/Users/u", "darwin")).toBe("/opt/homebrew/bin/agy");
 	expect(resolveAgyBinary({}, () => null, () => false, "/home/u", "linux")).toBe("agy");
+});
+
+test("parseModelsOutput and readModels discover base models and sorted efforts from agy models", async () => {
+	const parsed = parseModelsOutput(
+		[
+			"Fetching available models...",
+			"gemini-4-neon-xhigh\tGemini Neon (XHigh)",
+			"gemini-4-neon-low\tGemini Neon (Low)",
+			"gemini-pro-orchestrator\tOrchestrator (Carbon)",
+			"claude-opus-5-5-high\tClaude Opus 5.5 (High)",
+			"claude-opus-5-5-low\tClaude Opus 5.5 (Low)",
+			"",
+		].join("\n"),
+	);
+	expect(parsed).toEqual([
+		{ id: "gemini-4-neon", name: "Gemini Neon", efforts: ["low", "xhigh"] },
+		{ id: "gemini-pro-orchestrator", name: "Orchestrator (Carbon)", efforts: [] },
+		{ id: "claude-opus-5-5", name: "Claude Opus 5.5", efforts: ["low", "high"] },
+	]);
+
+	const live = await readModels(FAKE_AGY);
+	expect(live.map(m => m.id)).toEqual([
+		"gemini-4-neon",
+		"gemini-4-carbon",
+		"gemini-helium",
+		"gemini-pro-orchestrator-neon",
+		"gemini-pro-orchestrator",
+		"claude-opus-5-5",
+	]);
+	expect(live.find(m => m.id === "claude-opus-5-5")?.efforts).toEqual(["low", "medium", "high"]);
+});
+
+test("/agy refresh discovers models into cache and /agy remove unregisters and deletes an added account", async () => {
+	const inprocAccounts = path.join(ROOT, "inproc-accounts");
+	const workDir = path.join(inprocAccounts, "work");
+	fs.mkdirSync(path.join(workDir, "antigravity-acp"), { recursive: true });
+	fs.writeFileSync(path.join(workDir, "antigravity-acp", "antigravity-oauth-token"), JSON.stringify({ id_token_email: "work@example.com" }));
+
+	const registered = new Map<string, Json>();
+	const unregistered: string[] = [];
+	const commands = new Map<string, (args: string, ctx: Json) => Promise<void>>();
+	const notes: string[] = [];
+	const fakePi: Json = {
+		registerProvider(name: string, cfg: Json) {
+			registered.set(name, cfg);
+		},
+		unregisterProvider(name: string) {
+			unregistered.push(name);
+			registered.delete(name);
+		},
+		on() {},
+		registerCommand(name: string, def: Json) {
+			commands.set(name, def.handler);
+		},
+	};
+	agyMod.default(fakePi);
+	expect(registered.has("agy")).toBe(true);
+	expect(registered.has("agy-work")).toBe(true);
+
+	const agyCmd = commands.get("agy")!;
+	const ctx: Json = { cwd: ROOT, ui: { notify: (msg: string) => notes.push(msg), input: async () => "" } };
+
+	await agyCmd("refresh", ctx);
+	const agyModels = registered.get("agy")?.models?.map((m: Json) => m.id) ?? [];
+	expect(agyModels).toContain("gemini-helium");
+	expect(agyModels).toContain("claude-opus-5-5");
+	expect(agyMod.effortFor({ id: "claude-opus-5-5" }, "xhigh")).toBe("high");
+	expect(fs.existsSync(path.join(inprocAccounts, ".models", "agy.json"))).toBe(true);
+
+	await agyCmd("remove work", ctx);
+	expect(unregistered).toContain("agy-work");
+	expect(fs.existsSync(workDir)).toBe(false);
+	expect(fs.existsSync(path.join(inprocAccounts, ".models", "agy-work.json"))).toBe(false);
+	expect(notes.at(-1)).toBe("Removed agy-work.");
 });

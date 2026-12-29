@@ -22,6 +22,16 @@ export interface Usage {
 	throttled?: boolean;
 }
 
+export interface ModelSpec {
+	id: string;
+	name: string;
+	efforts: string[];
+}
+
+export const EFFORT_ORDER = ["minimal", "low", "medium", "high", "xhigh", "max"] as const;
+const EFFORT_SUFFIX = /-(minimal|low|medium|high|xhigh|max)$/i;
+const EFFORT_LABEL = /\s*\((?:minimal|low|medium|high|xhigh|extra|max)\)\s*$/i;
+
 export const USAGE_CACHE_TTL_MS = 60_000;
 
 interface CacheEntry {
@@ -66,6 +76,65 @@ export function ensureAccountLink(dir: string): string {
 	return home;
 }
 
+/** Clean env for running stock `agy` subcommands on either the default keyring login or an isolated account dir. */
+export function accountEnv(dir?: string): NodeJS.ProcessEnv {
+	const env: NodeJS.ProcessEnv = { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
+	delete env.GEMINI_HOME;
+	delete env.AGY_ACP_FORCE_FILE_STORAGE;
+	delete env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE;
+	delete env.ANTIGRAVITY_APP_DATA_DIR;
+	if (dir) {
+		// Unlike `agy acp`, `agy usage` and `agy models` look for a login below HOME.
+		env.HOME = ensureAccountLink(dir);
+		env.AGY_ACP_FORCE_FILE_STORAGE = "1";
+		env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
+	}
+	return env;
+}
+
+/** Parses `agy models` tab-separated output (`<id>\t<Display Name>`), grouping effort suffixes into base models. */
+export function parseModelsOutput(stdout: string): ModelSpec[] {
+	const grouped = new Map<string, { name: string; efforts: Set<string> }>();
+	for (const rawLine of stdout.split(/\r?\n/)) {
+		const tab = rawLine.indexOf("\t");
+		if (tab <= 0) continue;
+		const rawId = rawLine.slice(0, tab).trim();
+		const rawName = rawLine.slice(tab + 1).trim();
+		if (!rawId || !rawName || /\s/.test(rawId)) continue;
+		const match = rawId.match(EFFORT_SUFFIX);
+		const id = match ? rawId.slice(0, -match[0].length) : rawId;
+		const effort = match?.[1].toLowerCase();
+		const name = (match ? rawName.replace(EFFORT_LABEL, "").trim() : rawName) || rawName;
+		let entry = grouped.get(id);
+		if (!entry) {
+			entry = { name, efforts: new Set() };
+			grouped.set(id, entry);
+		}
+		if (effort) entry.efforts.add(effort);
+	}
+	const rank = (e: string) => {
+		const idx = EFFORT_ORDER.indexOf(e as (typeof EFFORT_ORDER)[number]);
+		return idx >= 0 ? idx : EFFORT_ORDER.length;
+	};
+	return [...grouped.entries()].map(([id, { name, efforts }]) => ({
+		id,
+		name,
+		efforts: [...efforts].sort((a, b) => rank(a) - rank(b)),
+	}));
+}
+
+/** Discovers models offered by `agy` for an account using `agy models` (no model turn, no quota). */
+export async function readModels(agy: string, dir?: string): Promise<ModelSpec[]> {
+	const { stdout, stderr } = await promisify(execFile)(agy, ["models"], {
+		cwd: os.tmpdir(),
+		env: accountEnv(dir),
+		timeout: 15_000,
+	});
+	const models = parseModelsOutput(stdout);
+	if (models.length === 0) throw new Error(stderr.trim() || "agy models returned no models");
+	return models;
+}
+
 /** Asks agy's own `usage` command: no model turn, no conversation. `dir` holds an added account's login. */
 export async function readUsage(
 	agy: string,
@@ -81,17 +150,7 @@ export async function readUsage(
 	if (existing) return existing;
 
 	const run = (async (): Promise<Usage> => {
-		const env: NodeJS.ProcessEnv = { ...process.env, AGY_CLI_DISABLE_AUTO_UPDATE: "true" };
-		delete env.GEMINI_HOME;
-		delete env.AGY_ACP_FORCE_FILE_STORAGE;
-		delete env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE;
-		delete env.ANTIGRAVITY_APP_DATA_DIR;
-		if (dir) {
-			// Unlike `agy acp`, this command only looks for a login below the home folder.
-			env.HOME = ensureAccountLink(dir);
-			env.AGY_ACP_FORCE_FILE_STORAGE = "1";
-			env.AGY_CLI_FORCE_FILE_TOKEN_STORAGE = "1";
-		}
+		const env = accountEnv(dir);
 		try {
 			const { stdout, stderr } = await promisify(execFile)(agy, ["usage", "--output-format", "json"], {
 				cwd: os.tmpdir(),

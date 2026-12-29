@@ -8,6 +8,35 @@ import * as fs from "node:fs";
 import * as path from "node:path";
 import * as readline from "node:readline";
 
+if (process.argv[2] === "models") {
+	if (process.env.FAKE_MODELS_MODE === "error") {
+		process.stderr.write("Error: Please sign in to view available models.\n");
+		process.exit(1);
+	}
+	process.stdout.write(
+		[
+			"Fetching available models...",
+			"gemini-4-neon-high\tGemini Neon (High)",
+			"gemini-4-neon-xhigh\tGemini Neon (XHigh)",
+			"gemini-4-neon-medium\tGemini Neon (Medium)",
+			"gemini-4-neon-low\tGemini Neon (Low)",
+			"gemini-4-carbon-medium\tGemini Carbon (Medium)",
+			"gemini-4-carbon-high\tGemini Carbon (High)",
+			"gemini-4-carbon-low\tGemini Carbon (Low)",
+			"gemini-helium-high\tGemini Helium (High)",
+			"gemini-helium-xhigh\tGemini Helium (XHigh)",
+			"gemini-helium-low\tGemini Helium (Low)",
+			"gemini-pro-orchestrator-neon\tOrchestrator (Neon)",
+			"gemini-pro-orchestrator\tOrchestrator (Carbon)",
+			"claude-opus-5-5-low\tClaude Opus 5.5 (Low)",
+			"claude-opus-5-5-medium\tClaude Opus 5.5 (Medium)",
+			"claude-opus-5-5-high\tClaude Opus 5.5 (High)",
+			"",
+		].join("\n"),
+	);
+	process.exit(0);
+}
+
 if (process.argv[2] === "usage") {
 	if (process.env.FAKE_USAGE_CALLS) fs.appendFileSync(process.env.FAKE_USAGE_CALLS, "1\n");
 	let mode = process.env.FAKE_USAGE_MODE ?? "ok";

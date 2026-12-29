@@ -1,14 +1,21 @@
 # omp-agy
 
-Use Google's unmodified **Antigravity CLI (`agy acp`)** as a first-class model provider inside [Oh My Pi (`omp`)](https://github.com/can1357/oh-my-pi).
+Use Google's unmodified **Antigravity CLI (`agy acp`)** inside [Oh My Pi (`omp`)](https://github.com/can1357/oh-my-pi) as an ACP frontend.
+
+> [!WARNING]
+> **Not guaranteed safe — use at your own risk.**
+>
+> Review Google's [Antigravity Terms of Service](https://antigravity.google/terms) before using this plugin. Google's terms permit wrapping the unmodified Antigravity harness with a third-party ACP user interface and MCP servers, and prohibit extracting OAuth tokens, repurposing the harness as a raw model proxy for an external agent loop, or sharing/pooling entitlements.
+>
+> Even when running stock `agy`, **account compliance is not 100% guaranteed**: Google's automated enforcement does not publish its triggers, users have reported Antigravity suspensions even on stock CLI workflows, and repeat violations after an appeal may become permanent. Do **not** configure `omp` fallback/retry chains across multiple `agy` accounts or pool accounts to bypass limits. If you just want Gemini models directly inside `omp`'s own loop, use a [Gemini API key](https://aistudio.google.com/apikey) or Google's [Google AI Ultra in participating apps](https://aistudio.google.com/docs/google-ai-plan-in-other-apps) sign-in instead.
 
 Unlike `omp`'s built-in `antigravity-cli` provider (which launches `agy acp --agent bridge` with `tools: []` and exports OAuth credentials), **`omp-agy` runs stock `agy acp` untouched**:
 
-- **`agy` keeps its own brain, native tools, and OAuth login** — including Gemini's native multimodal `read_file` (video at custom FPS, audio, images, PDFs) and Google's native Antigravity agent loop. Zero credential scraping, zero token export, zero API spoofing.
+- **`agy` keeps its own brain, native tools, and OAuth login** — including Gemini's native multimodal `read_file` (video at custom FPS, audio, images, PDFs) and Google's native Antigravity agent loop. No OAuth token export and no API spoofing.
 - **Two-way `omp` orchestration over localhost MCP** — exposes `omp`'s `task`, `wait`, `todo`, `ask`, `agent_message`, `agent_read`, and detached `daemon_*` tools to Gemini, so Gemini Neon can spawn and coordinate Claude Opus, Codex/Astra, or other `omp` subagents directly.
 - **Seamless mid-chat model switching & compaction** — switch between Claude/Codex and Gemini mid-conversation (spilling large histories cleanly under `agy`'s ~190 KB prompt limit), resume sessions across restarts, and compact natively.
 - **Live retry notices, dynamic model discovery & zero-quota `/usage`** — automatically discovers every model available on each account via `agy models` (cached for 6 h, refreshed on demand with `/agy refresh`), tails `agy`'s log file to surface 429/503 retry timers in under a second, and reads quota via stock `agy usage --output-format json`.
-- **Manual multi-account isolation** — add extra Google logins with `/agy login <name>` (isolated under `~/.omp/agy/<name>`, sharing rules/hooks/MCP/skills), remove them with `/agy remove <name>`, and switch manually via `/model`. Never pools or auto-rotates accounts.
+- **Manual multi-account isolation (optional, higher risk)** — add extra Google logins with `/agy login <name>` (isolated under `~/.omp/agy/<name>`, sharing rules/hooks/MCP/skills), remove them with `/agy remove <name>`, and switch manually via `/model`. Never pools or auto-rotates accounts; do not put multiple `agy` accounts in an `omp` fallback chain.
 - **Detached background daemons** — `daemon_start`, `daemon_list`, and `daemon_stop` run dev servers/watchers outside `agy`'s process group so pressing `Esc` or switching models does not kill them.
 
 ## Comparison with `omp`'s built-in `antigravity-cli`
